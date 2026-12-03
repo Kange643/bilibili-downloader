@@ -26,21 +26,15 @@ jobs:
                   $ffprobe = Get-ChildItem ffmpeg-unpack -Recurse -Filter ffprobe.exe | Select-Object -First 1
                   New-Item -ItemType Directory -Force -Path bundle | Out-Null
                   Copy-Item $ffmpeg.FullName bundle/ffmpeg.exe
-                  if ($ffprobe) { Copy-Item $ffprobe.FullName bundle/ffprobe.exe }
-            - name: Download yt-dlp
-              shell: pwsh
-              run: |
-                  New-Item -ItemType Directory -Force -Path bundle | Out-Null
-                  $url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-                  Invoke-WebRequest -Uri $url -OutFile bundle/yt-dlp.exe
-                  if (-not (Test-Path bundle/yt-dlp.exe)) { throw "yt-dlp.exe download failed" }
+                  Copy-Item $ffprobe.FullName bundle/ffprobe.exe
             - name: Build standalone EXE
               shell: pwsh
               run: |
                   pyinstaller --noconfirm --clean --onefile --windowed `
                     --name BilibiliDownloader `
+                    --collect-all yt_dlp `
                     --add-binary "bundle/ffmpeg.exe;." `
-                    --add-binary "bundle/yt-dlp.exe;." `
+                    --add-binary "bundle/ffprobe.exe;." `
                     app.py
                   Copy-Item dist/BilibiliDownloader.exe .
             - name: Upload EXE artifact
