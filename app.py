@@ -77,6 +77,7 @@ class DownloaderApp:
         self.root.geometry("720x560")
         self.root.minsize(650, 500)
         self.downloading = False
+        self.format_logged = False
         self.output_dir = os.path.join(
             os.path.expanduser("~"), "Videos", "Bilibili")
         os.makedirs(self.output_dir, exist_ok=True)
@@ -196,15 +197,15 @@ class DownloaderApp:
             "FFmpeg：" + (ffmpeg if ffmpeg else "未找到；部分视频可能无法合并为 MP4"))
 
     def quality_options(self):
-        # 返回 (format, format_sort)：优先目标清晰度，取不到则自动回退。
+        # 返回 (format, format_sort)：先卡清晰度，再优先 H.264，兼容性最好。
         q = self.quality_var.get()
         if q.startswith("1080"):
-            return "bv*+ba/b", ["res:1080"]
+            return "bv*+ba/b", ["res:1080", "vcodec:h264"]
         if q.startswith("720"):
-            return "bv*+ba/b", ["res:720"]
+            return "bv*+ba/b", ["res:720", "vcodec:h264"]
         if q.startswith("480"):
-            return "bv*+ba/b", ["res:480"]
-        return "bv*+ba/b", []
+            return "bv*+ba/b", ["res:480", "vcodec:h264"]
+        return "bv*+ba/b", ["vcodec:h264"]
 
     def start_download(self):
         if self.downloading:
@@ -225,6 +226,7 @@ class DownloaderApp:
         os.makedirs(folder, exist_ok=True)
 
         self.downloading = True
+        self.format_logged = False
         self.download_btn.configure(state="disabled")
         self.progress_var.set(0)
         self.percent_label.configure(text="0%")
@@ -261,9 +263,30 @@ class DownloaderApp:
             opts["ffmpeg_location"] = ffmpeg_dir
         return opts
 
+    def log_selected_format(self, info):
+        # 把最终选中的流打成一行日志，方便判断是不是 AV1 这类兼容性差的编码。
+        formats = info.get("requested_formats") or [info]
+        parts = []
+        has_av1 = False
+        for fmt in formats:
+            vcodec = fmt.get("vcodec") or ""
+            acodec = fmt.get("acodec") or ""
+            codec = vcodec if vcodec not in ("", "none") else acodec
+            if codec.startswith("av01"):
+                has_av1 = True
+            resolution = fmt.get("resolution") or ""
+            parts.append(" ".join(
+                x for x in (str(fmt.get("format_id") or ""), codec, resolution) if x))
+        self.ui_log("选中格式：" + " | ".join(parts))
+        if has_av1:
+            self.ui_log("提示：该流为 AV1 编码，部分 Windows 播放器需安装 AV1 视频扩展。")
+
     def progress_hook(self, data):
         status = data.get("status")
         if status == "downloading":
+            if not self.format_logged:
+                self.format_logged = True
+                self.log_selected_format(data.get("info_dict") or {})
             total = data.get("total_bytes") or data.get("total_bytes_estimate")
             done = data.get("downloaded_bytes") or 0
             if total:
