@@ -10,7 +10,13 @@ from tkinter.scrolledtext import ScrolledText
 
 APP_TITLE = "B站视频下载器（MP4）"
 
-NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+try:
+    import yt_dlp
+    from yt_dlp.version import __version__ as YTDLP_VERSION
+except ImportError:
+    # 只有源码直跑且未安装 yt-dlp 时才会走到这里；打包版一定带着模块。
+    yt_dlp = None
+    YTDLP_VERSION = None
 
 
 def bundled_dir():
@@ -35,30 +41,33 @@ def find_bundled(name):
     return None
 
 
-def find_ytdlp():
-    # 打包后绝不回退到 sys.executable：那会把本程序当成 yt-dlp 再次启动，造成窗口无限弹出。
-    bundled = find_bundled("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
-    if bundled:
-        return [bundled]
-    exe = shutil.which("yt-dlp")
-    if exe:
-        return [exe]
-    if getattr(sys, "frozen", False):
-        return None
-    # Support Python module installation when the Scripts folder is not on PATH.
-    return [sys.executable, "-m", "yt_dlp"]
-
-
-def command_prefix():
-    return find_ytdlp() or []
-
-
 def ffmpeg_location():
-    # 打包内的 FFmpeg 目录，供 yt-dlp 的 --ffmpeg-location 使用。
+    # 打包内的 FFmpeg 目录，告诉 yt-dlp 去哪找 ffmpeg。
     bundled = find_bundled("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
     if bundled:
         return os.path.dirname(bundled)
     return None
+
+
+class YdlLogger:
+    """把 yt-dlp 的日志转发到界面日志框。"""
+
+    def __init__(self, emit):
+        self.emit = emit
+
+    def debug(self, msg):
+        # [debug] 级别的输出非常碎，丢掉。
+        if not msg.startswith("[debug]"):
+            self.emit(msg)
+
+    def info(self, msg):
+        self.emit(msg)
+
+    def warning(self, msg):
+        self.emit("警告：" + msg)
+
+    def error(self, msg):
+        self.emit("错误：" + msg)
 
 
 class DownloaderApp:
@@ -68,7 +77,6 @@ class DownloaderApp:
         self.root.geometry("720x560")
         self.root.minsize(650, 500)
         self.downloading = False
-        self.proc = None
         self.output_dir = os.path.join(
             os.path.expanduser("~"), "Videos", "Bilibili")
         os.makedirs(self.output_dir, exist_ok=True)
@@ -145,7 +153,7 @@ class DownloaderApp:
                    command=self.open_folder).pack(side="left")
         ttk.Button(bottom, text="检查依赖", command=self.check_tools).pack(
             side="left", padx=8)
-        ttk.Label(bottom, text="需要 yt-dlp；合并独立音视频流通常需要 FFmpeg。",
+        ttk.Label(bottom, text="内置 yt-dlp 与 FFmpeg；可用清晰度受视频与账号权限限制。",
                   foreground="#666").pack(side="right")
 
     def log_line(self, message):
@@ -175,42 +183,35 @@ class DownloaderApp:
             subprocess.Popen(["xdg-open", folder])
 
     def check_tools(self):
-        prefix = find_ytdlp()
-        if not prefix:
-            self.status_var.set("未检测到 yt-dlp，请确认程序目录中有 yt-dlp.exe")
-            self.log_line("未找到 yt-dlp：请确认 yt-dlp.exe 与程序位于同一目录。")
+        if yt_dlp is None:
+            self.status_var.set("缺少 yt-dlp 模块，请重新获取完整程序")
+            self.log_line("yt-dlp 模块缺失：打包版不应出现；源码直跑请先 pip install yt-dlp。")
         else:
-            try:
-                result = subprocess.run(prefix + ["--version"], capture_output=True, text=True,
-                                        timeout=15, creationflags=NO_WINDOW)
-                if result.returncode == 0:
-                    self.status_var.set("yt-dlp 已就绪：" + result.stdout.strip())
-                    self.log_line("yt-dlp 版本：" + result.stdout.strip())
-                else:
-                    self.status_var.set("yt-dlp 运行失败，请查看日志")
-                    self.log_line("yt-dlp 检查失败：" +
-                                  (result.stderr or result.stdout).strip())
-            except Exception as exc:
-                self.status_var.set("依赖检查失败")
-                self.log_line("检查失败：" + str(exc))
+            self.status_var.set("yt-dlp 已就绪：" + YTDLP_VERSION)
+            self.log_line("yt-dlp 版本：" + YTDLP_VERSION)
 
         ffmpeg = find_bundled("ffmpeg.exe" if os.name ==
                               "nt" else "ffmpeg") or shutil.which("ffmpeg")
         self.log_line(
             "FFmpeg：" + (ffmpeg if ffmpeg else "未找到；部分视频可能无法合并为 MP4"))
 
-    def quality_args(self):
+    def quality_options(self):
+        # 返回 (format, format_sort)：优先目标清晰度，取不到则自动回退。
         q = self.quality_var.get()
         if q.startswith("1080"):
-            return ["-S", "res:1080", "-f", "bv*+ba/b"]
+            return "bv*+ba/b", ["res:1080"]
         if q.startswith("720"):
-            return ["-S", "res:720", "-f", "bv*+ba/b"]
+            return "bv*+ba/b", ["res:720"]
         if q.startswith("480"):
-            return ["-S", "res:480", "-f", "bv*+ba/b"]
-        return ["-f", "bv*+ba/b"]
+            return "bv*+ba/b", ["res:480"]
+        return "bv*+ba/b", []
 
     def start_download(self):
         if self.downloading:
+            return
+        if yt_dlp is None:
+            messagebox.showerror(
+                "缺少依赖", "内置的 yt-dlp 模块不可用，请重新获取完整程序。")
             return
         url = self.url_var.get().strip()
         if not url or not re.match(r"^https?://", url, re.I):
@@ -234,57 +235,67 @@ class DownloaderApp:
             target=self.download_worker, args=(url, folder), daemon=True)
         thread.start()
 
-    def download_worker(self, url, folder):
-        ffmpeg_dir = ffmpeg_location()
-        cmd = command_prefix() + [
-            "--newline", "--no-warnings",
-            "-P", folder,
-            "-o", "%(title).180B [%(id)s].%(ext)s",
-            "-t", "mp4",
-        ] + (["--ffmpeg-location", ffmpeg_dir] if ffmpeg_dir else []) + self.quality_args() + [url]
+    def ui(self, func, *args):
+        # 工作线程更新界面统一走这里，避免 tkinter 跨线程直接操作控件。
+        self.root.after(0, func, *args)
 
+    def ui_log(self, message):
+        self.ui(self.log_line, message)
+
+    def build_ydl_opts(self, folder):
+        fmt, sort = self.quality_options()
+        opts = {
+            "paths": {"home": folder},
+            "outtmpl": "%(title).180B [%(id)s].%(ext)s",
+            "format": fmt,
+            "merge_output_format": "mp4",
+            "logger": YdlLogger(self.ui_log),
+            "progress_hooks": [self.progress_hook],
+            "quiet": True,
+            "noprogress": True,
+        }
+        if sort:
+            opts["format_sort"] = sort
+        ffmpeg_dir = ffmpeg_location()
+        if ffmpeg_dir:
+            opts["ffmpeg_location"] = ffmpeg_dir
+        return opts
+
+    def progress_hook(self, data):
+        status = data.get("status")
+        if status == "downloading":
+            total = data.get("total_bytes") or data.get("total_bytes_estimate")
+            done = data.get("downloaded_bytes") or 0
+            if total:
+                self.ui(self.update_progress,
+                        min(99.0, done * 100.0 / total), "正在下载…")
+            else:
+                self.ui(self.set_status, "正在下载…")
+        elif status == "finished":
+            self.ui(self.update_progress, 99, "正在合并音视频…")
+
+    def download_worker(self, url, folder):
         # Do not attempt to bypass paywalls, DRM, access controls, or platform restrictions.
         try:
-            self.root.after(0, self.log_line, "执行命令：" +
-                            subprocess.list2cmdline(cmd))
-            creationflags = NO_WINDOW
-            self.proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-                bufsize=1, creationflags=creationflags
-            )
-            for line in self.proc.stdout:
-                line = line.rstrip()
-                if not line:
-                    continue
-                self.root.after(0, self.log_line, line)
-                match = re.search(r"\[download\]\s+([0-9.]+)%", line)
-                if match:
-                    pct = min(100.0, float(match.group(1)))
-                    self.root.after(0, self.update_progress, pct, "正在下载…")
-                elif "Merging formats" in line or "正在合并" in line:
-                    self.root.after(0, self.update_progress, 99, "正在合并音视频…")
-            code = self.proc.wait()
+            self.ui(self.log_line, "开始处理：" + url)
+            with yt_dlp.YoutubeDL(self.build_ydl_opts(folder)) as ydl:
+                code = ydl.download([url])
             if code == 0:
-                self.root.after(0, self.update_progress, 100, "下载完成")
-                self.root.after(0, messagebox.showinfo,
-                                "下载完成", "视频已保存到：\n" + folder)
+                self.ui(self.update_progress, 100, "下载完成")
+                self.ui(messagebox.showinfo, "下载完成",
+                        "视频已保存到：\n" + folder)
             else:
-                self.root.after(0, self.set_status, "下载失败（请查看日志）")
-                self.root.after(0, messagebox.showerror, "下载失败",
-                                "下载未成功。请查看运行日志；可能是视频权限、网络或依赖问题。")
-        except FileNotFoundError:
-            self.root.after(0, messagebox.showerror, "找不到 yt-dlp",
-                            "请确认 yt-dlp.exe 与程序位于同一目录，或先安装 yt-dlp 后重新打开本程序。")
-            self.root.after(0, self.set_status, "缺少 yt-dlp")
+                self.ui(self.set_status, "下载失败（请查看日志）")
+                self.ui(messagebox.showerror, "下载失败",
+                        "下载未成功。请查看运行日志；可能是视频权限、网络或依赖问题。")
         except Exception as exc:
-            self.root.after(0, self.log_line, "错误：" + str(exc))
-            self.root.after(0, self.set_status, "发生错误")
+            self.ui(self.log_line, "错误：" + str(exc))
+            self.ui(self.set_status, "下载失败（请查看日志）")
+            self.ui(messagebox.showerror, "下载失败",
+                    "下载未成功。请查看运行日志；可能是视频权限、网络或依赖问题。")
         finally:
-            self.proc = None
             self.downloading = False
-            self.root.after(
-                0, lambda: self.download_btn.configure(state="normal"))
+            self.ui(lambda: self.download_btn.configure(state="normal"))
 
     def update_progress(self, pct, status):
         self.progress_var.set(pct)
@@ -296,9 +307,6 @@ class DownloaderApp:
 
 
 if __name__ == "__main__":
-    # 防御：旧版本可能把自己当成 yt-dlp 再次启动，这里直接退出，避免窗口无限弹出。
-    if getattr(sys, "frozen", False) and any(a in ("-m", "yt_dlp") for a in sys.argv[1:]):
-        sys.exit(0)
     root = tk.Tk()
     try:
         ttk.Style().theme_use("vista")
